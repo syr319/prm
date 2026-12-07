@@ -54,6 +54,8 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "distill"))
 
+from release_data import write_json
+
 from step4_build_student_model import DistillPRM, build_input_text
 
 N_VALUES = [1, 4, 8, 16, 32]
@@ -460,7 +462,11 @@ def main():
     print(f"Loading candidates from {args.candidates_path} ...")
     with open(args.candidates_path, encoding="utf-8") as f:
         data = json.load(f)
+    if not data or not data[0].get("candidates"):
+        parser.error("The candidate file must contain problems with candidate solutions.")
     n_candidates = len(data[0]["candidates"])
+    if any(len(item["candidates"]) != n_candidates for item in data):
+        parser.error("Every problem must have the same number of candidates.")
     print(f"  {len(data)} problems  ×  {n_candidates} candidates each")
 
     # Validate N values
@@ -502,90 +508,82 @@ def main():
     # ── PRM reranking ──────────────────────────────────────────────────────────
     if args.prm_checkpoint and args.tag not in all_results:
         prm_ckpt = Path(args.prm_checkpoint)
-        if not prm_ckpt.is_absolute():
-            prm_ckpt = ROOT / args.prm_checkpoint
-        # if not prm_ckpt.exists():
-        #     print(f"\n[{args.tag}] Checkpoint not found: {prm_ckpt} — skipping PRM reranking.")
-        # else:
-            print(f"\n[{args.tag}] Loading PRM model (type={args.model_type}) ...")
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            print(f"  Device: {device}")
+        if not prm_ckpt.is_absolute() and not prm_ckpt.exists():
+            prm_ckpt = ROOT / prm_ckpt
+        if not prm_ckpt.exists():
+            parser.error(f"PRM checkpoint not found: {prm_ckpt}")
+        if args.model_type == "distillprm" and not args.student_model:
+            parser.error("--student_model is required for model_type=distillprm")
 
-            if args.model_type == "skywork":
-                model, tokenizer = load_skywork_prm(str(prm_ckpt), device)
-                # Skywork scores per-candidate (whole response at once)
-                _score_fn = lambda problem, candidates: score_all_candidates_skywork(
-                    model, tokenizer, problem, candidates,
-                    device, args.max_length, args.batch_size,
-                )
-            else:
-                # distillprm — needs separate backbone tokenizer
-                if not args.student_model:
-                    print(f"\n[{args.tag}] --student_model is required for model_type=distillprm. Skipping.")
-                    args.prm_checkpoint = None  # skip save below
-                else:
-                    from transformers import AutoTokenizer
-                    tokenizer = AutoTokenizer.from_pretrained(
-                        args.student_model, trust_remote_code=True)
-                    tokenizer.padding_side = "right"
-                    if tokenizer.pad_token is None:
-                        tokenizer.pad_token = tokenizer.eos_token
-                    model = load_prm(str(prm_ckpt), args.student_model, device)
-                    _score_fn = lambda problem, candidates: score_all_candidates(
-                        model, tokenizer, problem, candidates,
-                        device, args.max_length, args.batch_size,
-                    )
+        print(f"\n[{args.tag}] Loading PRM model (type={args.model_type}) ...")
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"  Device: {device}")
+        if args.model_type == "skywork":
+            model, tokenizer = load_skywork_prm(str(prm_ckpt), device)
+            score_candidates = score_all_candidates_skywork
+        else:
+            from transformers import AutoTokenizer
 
-        if prm_ckpt.exists() and args.prm_checkpoint:
-            # Pre-compute per-step scores for all 500 × N_max candidates
-            print(f"  Scoring all {len(data)} × {n_candidates} candidates  (agg={args.agg}) ...")
-            all_per_step: List[List[List[float]]] = []
-            t_score_start = time.perf_counter()
+            tokenizer = AutoTokenizer.from_pretrained(args.student_model, trust_remote_code=True)
+            tokenizer.padding_side = "right"
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+            model = load_prm(str(prm_ckpt), args.student_model, device)
+            score_candidates = score_all_candidates
 
-            for i, item in enumerate(data):
-                per_step = _score_fn(item["problem"], item["candidates"])
-                all_per_step.append(per_step)
-                if (i + 1) % 50 == 0:
-                    elapsed = time.perf_counter() - t_score_start
-                    eta = elapsed / (i + 1) * (len(data) - i - 1)
-                    print(f"  [{i+1}/{len(data)}]  elapsed={elapsed:.0f}s  eta={eta:.0f}s")
+        # Pre-compute per-step scores for all 500 × N_max candidates
+        print(f"  Scoring all {len(data)} × {n_candidates} candidates  (agg={args.agg}) ...")
+        all_per_step: List[List[List[float]]] = []
+        t_score_start = time.perf_counter()
 
-            total_scoring_time_ms = (time.perf_counter() - t_score_start) * 1000
-            avg_scoring_ms = total_scoring_time_ms / len(data)
-            print(f"  Scoring done: {total_scoring_time_ms/1000:.1f}s  "
-                  f"avg={avg_scoring_ms:.1f} ms/problem (N={n_candidates})")
+        for i, item in enumerate(data):
+            per_step = score_candidates(
+                model, tokenizer, item["problem"], item["candidates"],
+                device, args.max_length, args.batch_size,
+            )
+            all_per_step.append(per_step)
+            if (i + 1) % 50 == 0:
+                elapsed = time.perf_counter() - t_score_start
+                eta = elapsed / (i + 1) * (len(data) - i - 1)
+                print(f"  [{i+1}/{len(data)}]  elapsed={elapsed:.0f}s  eta={eta:.0f}s")
 
-            # Evaluate for each N
-            print(f"\n[{args.tag}] Evaluating accuracy (agg={args.agg}) ...")
-            acc: Dict[str, float] = {}
-            for n in n_values:
-                correct = 0
-                for item, per_step in zip(data, all_per_step):
-                    best_idx = select_prm(per_step, n, args.agg)
-                    pred_ans = extract_boxed(item["candidates"][best_idx])
-                    if answers_equal(pred_ans, item["answer"]):
-                        correct += 1
-                acc[str(n)] = correct / len(data)
-                print(f"  {args.tag:20s}  N={n:>2}  acc={acc[str(n)]:.4f}")
+        total_scoring_time_ms = (time.perf_counter() - t_score_start) * 1000
+        avg_scoring_ms = total_scoring_time_ms / len(data)
+        print(f"  Scoring done: {total_scoring_time_ms/1000:.1f}s  "
+              f"avg={avg_scoring_ms:.1f} ms/problem (N={n_candidates})")
 
-            # Timing: avg ms per problem across N_values (scales with N)
-            timing_per_n = {
-                str(n): round(avg_scoring_ms * n / n_candidates, 1)
-                for n in n_values
-            }
+        # Evaluate for each N
+        print(f"\n[{args.tag}] Evaluating accuracy (agg={args.agg}) ...")
+        acc: Dict[str, float] = {}
+        for n in n_values:
+            correct = 0
+            for item, per_step in zip(data, all_per_step):
+                best_idx = select_prm(per_step, n, args.agg)
+                pred_ans = extract_boxed(item["candidates"][best_idx])
+                if answers_equal(pred_ans, item["answer"]):
+                    correct += 1
+            acc[str(n)] = correct / len(data)
+            print(f"  {args.tag:20s}  N={n:>2}  acc={acc[str(n)]:.4f}")
 
-            all_results[args.tag] = {
-                "accuracy":        acc,
-                "model_type":      args.model_type,
-                "agg":             args.agg,
-                "avg_time_ms":     round(avg_scoring_ms, 1),
-                "timing_per_n_ms": timing_per_n,
-                "checkpoint":      str(prm_ckpt),
-            }
+        # Timing: avg ms per problem across N_values (scales with N)
+        timing_per_n = {
+            str(n): round(avg_scoring_ms * n / n_candidates, 1)
+            for n in n_values
+        }
 
-            # Free GPU memory
-            del model
-            torch.cuda.empty_cache()
+        all_results[args.tag] = {
+            "accuracy":        acc,
+            "model_type":      args.model_type,
+            "agg":             args.agg,
+            "avg_time_ms":     round(avg_scoring_ms, 1),
+            "timing_per_n_ms": timing_per_n,
+            "checkpoint":      str(prm_ckpt),
+        }
+
+        # Free GPU memory
+        del model
+        torch.cuda.empty_cache()
+
 
     elif args.tag in all_results:
         print(f"\n[{args.tag}] already in results — skipping PRM reranking.")
@@ -598,8 +596,7 @@ def main():
         "N_values":     n_values,
         "results":      all_results,
     }
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(output, f, ensure_ascii=False, indent=2)
+    write_json(output_path, output)
     print(f"\nResults saved → {output_path}")
 
     # ── Print summary table ────────────────────────────────────────────────────

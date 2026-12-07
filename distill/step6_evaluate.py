@@ -25,6 +25,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -114,9 +115,9 @@ def run_inference(
         dataset,
         batch_size  = batch_size,
         shuffle     = False,
-        num_workers = 4,
-        collate_fn  = lambda b: collate_fn(b, pad_token_id=pad_id),
-        pin_memory  = True,
+        num_workers = 4 if device.type == "cuda" else 0,
+        collate_fn  = partial(collate_fn, pad_token_id=pad_id),
+        pin_memory  = device.type == "cuda",
     )
 
     all_scores       = []
@@ -422,6 +423,7 @@ def evaluate_processbench(
     max_length:         int = 1024,
     student_model_path: str = STUDENT_MODEL_PATH,
     save_step_preds:    str = None,
+    threshold:          Optional[float] = None,
 ) -> dict:
     """
     Evaluate DistillPRM on ProcessBench using the official F1 metric.
@@ -430,9 +432,8 @@ def evaluate_processbench(
       acc_error   : accuracy on erroneous problems (label >= 0)
       acc_correct : accuracy on correct problems   (label == -1)
 
-    The score threshold is tuned on the GSM8K subset (maximises F1),
-    then applied to all other subsets — matching the protocol in the
-    ProcessBench paper (Zheng et al., 2024) and GenPRM Table 1.
+    An explicit threshold is shared by all splits. If omitted, retain the
+    historical behavior of tuning on GSM8K (or the first available split).
     """
     from transformers import AutoTokenizer
 
@@ -490,9 +491,9 @@ def evaluate_processbench(
             dataset,
             batch_size  = batch_size,
             shuffle     = False,
-            num_workers = 4,
-            collate_fn  = lambda b: collate_fn(b, pad_token_id=pad_id),
-            pin_memory  = True,
+            num_workers = 4 if device.type == "cuda" else 0,
+            collate_fn  = partial(collate_fn, pad_token_id=pad_id),
+            pin_memory  = device.type == "cuda",
         )
 
         all_scores: List[float] = []
@@ -506,22 +507,21 @@ def evaluate_processbench(
         split_data[split_name] = (pb_data, problem_map, np.array(all_scores))
 
     if not split_data:
-        return {}
+        raise FileNotFoundError(f"No ProcessBench splits found in {pb_dir}")
 
     # ── Tune threshold on GSM8K ───────────────────────────────────────────────
-    ref_split = "gsm8k" if "gsm8k" in split_data else next(iter(split_data))
-    ref_pb, ref_map, ref_scores = split_data[ref_split]
-
-    thresholds = np.linspace(0.01, 0.99, 200)
-    best_tau, best_f1_ref = 0.5, -1.0
-    for tau in thresholds:
-        f1, _, _ = _compute_f1_at_threshold(ref_pb, ref_map, ref_scores, tau)
-        if f1 > best_f1_ref:
-            best_f1_ref = f1
-            best_tau    = float(tau)
-
-    print(f"\n  Optimal threshold (tuned on {ref_split}): τ* = {best_tau:.4f}  "
-          f"→ {ref_split} F1 = {best_f1_ref:.4f}")
+    if threshold is None:
+        ref_split = "gsm8k" if "gsm8k" in split_data else next(iter(split_data))
+        ref_pb, ref_map, ref_scores = split_data[ref_split]
+        thresholds = np.linspace(0.01, 0.99, 200)
+        best_tau = float(max(
+            thresholds,
+            key=lambda tau: _compute_f1_at_threshold(ref_pb, ref_map, ref_scores, tau)[0],
+        ))
+        print(f"\n  Threshold tuned on {ref_split}: {best_tau:.4f}")
+    else:
+        best_tau = threshold
+        print(f"\n  Fixed threshold: {best_tau:.4f}")
 
     # ── Apply τ* to all splits ────────────────────────────────────────────────
     results = {}
@@ -617,7 +617,11 @@ def main():
                         help="Path to student backbone used when the checkpoint was trained")
     parser.add_argument("--save_step_preds", default=None,
                         help="Save step-level predictions to this JSON path")
+    parser.add_argument("--threshold", type=float,
+                        help="Fixed ProcessBench score threshold (paper protocol: 0.5)")
     args = parser.parse_args()
+    if args.threshold is not None and (not args.processbench or not 0 <= args.threshold <= 1):
+        parser.error("--threshold requires --processbench and a value in [0, 1]")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
@@ -640,6 +644,7 @@ def main():
             max_length         = args.max_length,
             student_model_path = args.student_model,
             save_step_preds    = args.save_step_preds,
+            threshold          = args.threshold,
         )
         print("\n" + "=" * 60)
         print("PROCESSBENCH RESULTS (official F1)")

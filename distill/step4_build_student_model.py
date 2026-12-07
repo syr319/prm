@@ -91,7 +91,7 @@ class DistillPRM(nn.Module):
             nn.Linear(head_hidden_dim, 1),
         )
 
-        # Head 2: error type classification (7 classes)
+        # Head 2: error type classification
         self.error_head = nn.Sequential(
             nn.Linear(hidden_dim, head_hidden_dim),
             nn.GELU(),
@@ -122,14 +122,14 @@ class DistillPRM(nn.Module):
         # attention_mask: 1 for real tokens, 0 for padding
         seq_lengths = attention_mask.sum(dim=1) - 1   # [batch] — index of last real token
         batch_size  = input_ids.size(0)
-        last_hidden = hidden[torch.arange(batch_size), seq_lengths]  # [batch, hidden]
+        last_hidden = hidden[torch.arange(batch_size, device=hidden.device), seq_lengths]  # [batch, hidden]
         return last_hidden
 
     def forward(self, input_ids, attention_mask):
         """
         Returns:
           score        : [batch]     — predicted step correctness probability (0..1)
-          error_logits : [batch, 7]  — unnormalized error type scores
+          error_logits : [batch, num_error_types]  — unnormalized error type scores
         """
         last_hidden  = self.get_last_token_hidden(input_ids, attention_mask)
         # Cast heads to float32 for numerical stability (backbone may be bfloat16)
@@ -260,6 +260,7 @@ def adaptive_score_loss(
     alpha_easy:             float = 0.9,
     alpha_hard:             float = 0.1,
     difficulty_temperature: float = 1.0,
+    kl_target:              Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Difficulty-adaptive blend of hard-label CE loss and soft-label KL loss.
@@ -267,12 +268,13 @@ def adaptive_score_loss(
     For easy steps (teacher confident): alpha ≈ alpha_easy → primarily CE
     For hard steps (teacher uncertain): alpha ≈ alpha_hard → primarily KL
 
-    Loss = alpha * CE(student, hard_label) + (1 - alpha) * KL(student || teacher)
+    Loss = alpha * CE(student, hard_label) + (1 - alpha) * KL(teacher || student)
 
     Args:
       student_score          : [batch]  float, P(correct) from student (after sigmoid)
       teacher_score          : [batch]  float, P(correct) from GenPRM (soft label)
       hard_label             : [batch]  float (0.0 or 1.0), binary correctness label
+      kl_target              : optional replacement for the KL target; routing still uses teacher_score
       alpha_easy             : CE weight when difficulty = 0 (easy)
       alpha_hard             : CE weight when difficulty = 1 (hard)
       difficulty_temperature : temperature for logit-scaled difficulty (1.0 = original)
@@ -287,10 +289,11 @@ def adaptive_score_loss(
         student_score, hard_label.float(), reduction="none"
     )   # [batch]
 
-    # KL divergence: KL(student || teacher)
+    # KL divergence: KL(teacher || student)
     # Treat as binary distributions: [P(wrong), P(correct)]
     student_dist = torch.stack([1.0 - student_score, student_score], dim=-1)   # [batch, 2]
-    teacher_dist = torch.stack([1.0 - teacher_score, teacher_score], dim=-1)   # [batch, 2]
+    target = teacher_score if kl_target is None else kl_target
+    teacher_dist = torch.stack([1.0 - target, target], dim=-1)   # [batch, 2]
     loss_kl = F.kl_div(
         torch.log(student_dist + 1e-8),
         teacher_dist,

@@ -33,6 +33,7 @@ import os
 import re
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -49,6 +50,7 @@ from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "distill"))
 
+from release_data import probability
 from step4_build_student_model import (
     DistillPRM,
     adaptive_score_loss,
@@ -144,7 +146,9 @@ class DistillPRMDataset(Dataset):
             return_tensors = "pt",
         )
         hard_label  = float(r["hard_label"])
-        soft_score  = float(r.get("soft_score", hard_label))
+        raw_score   = r.get("soft_score")
+        soft_score  = hard_label if raw_score is None else float(raw_score)
+        kl_target = float(r.get("kl_target", soft_score))
         if "error_type" in r:
             error_label = int(r["error_type"])
         else:
@@ -156,6 +160,7 @@ class DistillPRMDataset(Dataset):
             "attention_mask": enc["attention_mask"].squeeze(0),
             "hard_label":     torch.tensor(hard_label,  dtype=torch.float32),
             "soft_score":     torch.tensor(soft_score,  dtype=torch.float32),
+            "kl_target":      torch.tensor(kl_target, dtype=torch.float32),
             "error_label":    torch.tensor(error_label, dtype=torch.long),
              # 新增字段
             "step_index":     torch.tensor(r.get("step_index", 0),   dtype=torch.float32),
@@ -168,19 +173,21 @@ def collate_fn(batch, pad_token_id: int = 0):
     """Right-pad sequences in batch to the same length."""
     max_len = max(item["input_ids"].size(0) for item in batch)
     input_ids_list, attention_mask_list = [], []
-    hard_labels, soft_scores, error_labels = [], [], []
+    hard_labels, soft_scores, error_labels, kl_targets = [], [], [], []
     for item in batch:
         pad_len = max_len - item["input_ids"].size(0)
         input_ids_list.append(F.pad(item["input_ids"],      (0, pad_len), value=pad_token_id))
         attention_mask_list.append(F.pad(item["attention_mask"], (0, pad_len), value=0))
         hard_labels.append(item["hard_label"])
         soft_scores.append(item["soft_score"])
+        kl_targets.append(item.get("kl_target", item["soft_score"]))
         error_labels.append(item["error_label"])
     return {
         "input_ids":      torch.stack(input_ids_list),
         "attention_mask": torch.stack(attention_mask_list),
         "hard_label":     torch.stack(hard_labels),
         "soft_score":     torch.stack(soft_scores),
+        "kl_target":      torch.stack(kl_targets),
         "error_label":    torch.stack(error_labels),
     }
 
@@ -243,16 +250,17 @@ def compute_score_loss(
     soft_score:             torch.Tensor,
     hard_label:             torch.Tensor,
     difficulty_temperature: float = 1.0,
+    kl_target:              Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if mode == "ce":
         return F.binary_cross_entropy(student_score, hard_label)
     elif mode == "kl":
         return adaptive_score_loss(student_score, soft_score, hard_label,
-                                   alpha_easy=0.5, alpha_hard=0.5)
+                                   alpha_easy=0.5, alpha_hard=0.5, kl_target=kl_target)
     else:  # adaptive / adaptive_t2 / adaptive_t3 / adaptive_t5
         return adaptive_score_loss(student_score, soft_score, hard_label,
                                    alpha_easy=0.9, alpha_hard=0.1,
-                                   difficulty_temperature=difficulty_temperature)
+                                   difficulty_temperature=difficulty_temperature, kl_target=kl_target)
 
 
 # ─── Metrics ──────────────────────────────────────────────────────────────────
@@ -335,12 +343,13 @@ def evaluate(
         attention_mask = batch["attention_mask"].to(device)
         hard_label     = batch["hard_label"].to(device)
         soft_score     = batch["soft_score"].to(device)
+        kl_target      = batch["kl_target"].to(device)
         error_label    = batch["error_label"].to(device)
 
         student_score, error_logits = model(input_ids, attention_mask)
 
         l_score = compute_score_loss(mode, student_score, soft_score, hard_label,
-                                     difficulty_temperature=difficulty_temperature)
+                                     difficulty_temperature=difficulty_temperature, kl_target=kl_target)
         l_error = error_type_focal_loss(error_logits, error_label,
                                         class_weights=class_weights, gamma=focal_gamma)
         l_total = l_score + lambda_error * l_error
@@ -408,12 +417,13 @@ def train_one_epoch(
         attention_mask = batch["attention_mask"].to(device)
         hard_label     = batch["hard_label"].to(device)
         soft_score     = batch["soft_score"].to(device)
+        kl_target      = batch["kl_target"].to(device)
         error_label    = batch["error_label"].to(device)
 
         student_score, error_logits = model(input_ids, attention_mask)
 
         l_score = compute_score_loss(mode, student_score, soft_score, hard_label,
-                                     difficulty_temperature=difficulty_temperature)
+                                     difficulty_temperature=difficulty_temperature, kl_target=kl_target)
         l_error = error_type_focal_loss(error_logits, error_label,
                                         class_weights=class_weights, gamma=focal_gamma)
         l_total = l_score + lambda_error * l_error
@@ -584,6 +594,15 @@ def main():
     with open(data_path, encoding="utf-8") as f:
         records = json.load(f)
     records = [r for r in records if r.get("hard_label") in (0, 1)]
+    if len(records) < 2 or not 0 < args.val_frac < 1:
+        parser.error("Training requires at least two labeled records and 0 < --val_frac < 1")
+    if args.mode != "ce":
+        try:
+            for index, record in enumerate(records):
+                score = probability(record.get("soft_score"), f"soft_score at row {index}")
+                probability(record.get("kl_target", score), f"kl_target at row {index}")
+        except ValueError as error:
+            parser.error(str(error))
     if rank == 0:
         n_soft = sum(1 for r in records if "soft_score" in r)
         logger.info(
@@ -602,7 +621,7 @@ def main():
 
     # ── Dataset split ─────────────────────────────────────────────────────────
     dataset = DistillPRMDataset(records, tokenizer, max_length=args.max_length)
-    n_val   = max(1, int(len(dataset) * args.val_frac))
+    n_val   = min(len(dataset) - 1, max(1, int(len(dataset) * args.val_frac)))
     n_train = len(dataset) - n_val
     train_ds, val_ds = random_split(
         dataset,
@@ -612,7 +631,7 @@ def main():
     if rank == 0:
         logger.info(f"Train: {n_train:,}  Val: {n_val:,}")
 
-    _collate = lambda b: collate_fn(b, pad_token_id=pad_id)
+    _collate = partial(collate_fn, pad_token_id=pad_id)
 
     # Train loader: use DistributedSampler when running DDP
     train_sampler = DistributedSampler(train_ds, shuffle=True) if is_dist else None

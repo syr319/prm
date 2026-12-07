@@ -52,6 +52,8 @@ os.environ.pop("VLLM_USE_V1", None)
 os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = "1"
 from vllm import LLM, SamplingParams
 
+from release_data import write_json
+
 # ─── Paths ────────────────────────────────────────────────────────────────────
 ROOT         = Path(__file__).resolve().parents[1]
 MODEL_PATH   = str(ROOT / "models" / "GenPRM-7B")
@@ -372,6 +374,10 @@ def parse_args():
                    help="Resume from the latest checkpoint in CKPT_DIR")
     p.add_argument("--output",  type=str, default=str(OUTPUT_PATH),
                    help="Output JSON path")
+    p.add_argument("--model", default=MODEL_PATH)
+    p.add_argument("--parquet", type=Path, default=PARQUET_PATH)
+    p.add_argument("--checkpoint-dir", type=Path, default=CKPT_DIR)
+    p.add_argument("--tensor-parallel-size", type=int, default=1)
     return p.parse_args()
 
 
@@ -392,18 +398,23 @@ def main():
     args = parse_args()
     test_n      = args.test_n if args.test else None
     output_path = Path(args.output)
-    CKPT_DIR.mkdir(parents=True, exist_ok=True)
+    if args.test_n < 1 or args.tensor_parallel_size < 1:
+        raise SystemExit("--test-n and --tensor-parallel-size must be positive.")
+    checkpoint_dir = args.checkpoint_dir
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if not args.test:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 55)
     print("GenPRM-7B Soft Score Generation")
     print("=" * 55)
-    print(f"Model       : {MODEL_PATH}")
+    print(f"Model       : {args.model}")
     print(f"Mode        : {'TEST (%d steps)' % test_n if test_n else 'FULL'}")
     print(f"Output      : {output_path}")
 
     # ── 1. Tokenizer ──────────────────────────────────────────────────────────
     print("\n[1/4] Loading tokenizer...")
-    tokenizer   = AutoTokenizer.from_pretrained(MODEL_PATH)
+    tokenizer   = AutoTokenizer.from_pretrained(args.model)
     yes_token_id = tokenizer.encode("Yes", add_special_tokens=False)[-1]
     no_token_id  = tokenizer.encode("No",  add_special_tokens=False)[-1]
     print(f"  Yes token: id={yes_token_id}  repr={tokenizer.decode([yes_token_id])!r}")
@@ -411,29 +422,37 @@ def main():
 
     # ── 2. Build all prompts from parquet ─────────────────────────────────────
     print("\n[2/4] Loading parquet and building prompts...")
-    df = pd.read_parquet(PARQUET_PATH)
+    df = pd.read_parquet(args.parquet)
     prompts, records = prepare_all_prompts(df, tokenizer, max_steps=test_n)
     print(f"  Built {len(prompts):,} prompts from {len(df):,} conversations.")
 
+    if not prompts:
+        raise SystemExit("No scoring prompts found. Verify the parquet conversations schema.")
+
     # Show sample prompt to verify format
     print(f"\nSample prompt (step 0):")
-    print(f"  {prompts[0][:300].replace(chr(10), '\\n')!r}...")
-    print(f"  ...{prompts[0][-80:].replace(chr(10), '\\n')!r}")
+    print(f"  {prompts[0][:300]!r}...")
+    print(f"  ...{prompts[0][-80:]!r}")
 
     if len(prompts) > 1:
         print(f"\nSample prompt (step 1, has context):")
-        print(f"  {prompts[1][:300].replace(chr(10), '\\n')!r}...")
+        print(f"  {prompts[1][:300]!r}...")
 
     # ── 3. Resume from checkpoint if requested ────────────────────────────────
     start_idx = 0
     if args.resume and not args.test:
-        ckpt_path, n_done = find_latest_checkpoint(CKPT_DIR)
+        ckpt_path, n_done = find_latest_checkpoint(checkpoint_dir)
         if ckpt_path:
             print(f"\n[Resume] Loading checkpoint: {ckpt_path}  ({n_done:,} steps done)")
             with open(ckpt_path) as f:
                 done_records = json.load(f)
             # Overwrite the first n_done records with checkpoint data
+            if n_done != len(done_records) or n_done > len(records):
+                raise ValueError(f"Inconsistent checkpoint length: {ckpt_path}")
+            fields = ("conv_idx", "step_index", "question", "current_step", "hard_label")
             for i, r in enumerate(done_records):
+                if any(r[key] != records[i][key] for key in fields):
+                    raise ValueError(f"Checkpoint does not match input at step {i}: {ckpt_path}")
                 records[i] = r
             start_idx = n_done
             print(f"  Resuming from step {start_idx:,}")
@@ -447,13 +466,14 @@ def main():
     if remaining_count == 0:
         print("Nothing to do — all steps already scored.")
         print_score_stats(records)
+        write_json(output_path, records)
         return
 
     # ── 4. Load vLLM model ────────────────────────────────────────────────────
     print("\n[3/4] Loading GenPRM-7B with vLLM...")
     llm = LLM(
-        model=MODEL_PATH,
-        tensor_parallel_size=1,
+        model=args.model,
+        tensor_parallel_size=args.tensor_parallel_size,
         gpu_memory_utilization=0.90,
         enforce_eager=True,            # disable CUDA graphs (avoids flashinfer compile issues)
         enable_chunked_prefill=True,
@@ -501,16 +521,14 @@ def main():
 
         # Save checkpoint (skip in test mode to avoid cluttering disk)
         if not args.test:
-            ckpt_file = CKPT_DIR / f"ckpt_{abs_end}.json"
-            with open(ckpt_file, "w", encoding="utf-8") as f:
-                json.dump(records[:abs_end], f, ensure_ascii=False)
+            ckpt_file = checkpoint_dir / f"ckpt_{abs_end}.json"
+            write_json(ckpt_file, records[:abs_end])
             print(f"  Saved checkpoint: {ckpt_file}")
 
     # ── 6. Final statistics and save ──────────────────────────────────────────
     print_score_stats(records)
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(records, f, ensure_ascii=False, indent=2)
+    write_json(output_path, records)
     print(f"\nSaved {len(records):,} records to {output_path}")
 
     if not args.test:

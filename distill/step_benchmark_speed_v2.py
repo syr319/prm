@@ -87,11 +87,11 @@ OUTPUT_PREFIX    = "<output>\n**Judgement**: $\\boxed"
 # Data
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_benchmark_steps(num_problems: int, seed: int) -> List[dict]:
+def load_benchmark_steps(num_problems: int, seed: int, processbench_dir: Path = PROCESSBENCH_DIR) -> List[dict]:
     rng = random.Random(seed)
     all_problems = []
     for split in PROCESSBENCH_SPLITS:
-        fpath = PROCESSBENCH_DIR / f"{split}.json"
+        fpath = processbench_dir / f"{split}.json"
         if not fpath.exists():
             continue
         with open(fpath) as f:
@@ -257,11 +257,13 @@ def bench_distillprm(
                                device, bs, max_length)
 
         print(f"  [bs={bs}] timing {len(texts)} steps ...")
-        torch.cuda.synchronize(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         _distillprm_fwd_sorted(model, tokenizer, sorted_texts,
                                device, bs, max_length)
-        torch.cuda.synchronize(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - t0
 
         n = len(texts)
@@ -368,13 +370,15 @@ def bench_genprm_transformers(
 
     n = len(prompts)
     print(f"  Timing {n} steps ...")
-    torch.cuda.synchronize(device)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
     t0 = time.perf_counter()
     token_counts = _genprm_transformers_two_stages(
         model, tokenizer, prompts, device, batch_size,
         max_tokens_s1, max_tokens_s2, max_input_len, gen_kwargs, silent=False
     )
-    torch.cuda.synchronize(device)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
     elapsed = time.perf_counter() - t0
 
     avg_tokens = float(np.mean(token_counts)) if token_counts else 0.0
@@ -791,6 +795,14 @@ def parse_args():
     p.add_argument("--results_seed",     type=str, default=None,
                    metavar="JSON",
                    help="Path to a partial results JSON to seed results dict before running")
+    p.add_argument("--processbench-dir", default=str(PROCESSBENCH_DIR))
+    p.add_argument("--reports-dir", default=str(REPORTS_DIR))
+    p.add_argument("--distillprm-1_5b-checkpoint", default=str(DISTILLPRM_1_5B_CKPT))
+    p.add_argument("--distillprm-7b-checkpoint", default=str(DISTILLPRM_7B_CKPT))
+    p.add_argument("--distillprm-1_5b-backbone", default=str(DISTILLPRM_1_5B_BACKBONE))
+    p.add_argument("--distillprm-7b-backbone", default=str(DISTILLPRM_7B_BACKBONE))
+    p.add_argument("--genprm-1_5b-model", default=str(GENPRM_1_5B_DIR))
+    p.add_argument("--genprm-7b-model", default=str(GENPRM_7B_DIR))
     return p.parse_args()
 
 
@@ -803,12 +815,17 @@ def main():
         print(f"GPU    : {torch.cuda.get_device_name(0)}")
         print(f"VRAM   : {torch.cuda.get_device_properties(0).total_memory/1e9:.0f} GB")
 
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    if args.num_problems < 1 or args.warmup < 0 or min(args.batch_sizes) < 1:
+        raise SystemExit("Use positive numbers of problems and batch sizes, and nonnegative warmup.")
+    reports_dir = Path(args.reports_dir)
+    reports_dir.mkdir(parents=True, exist_ok=True)
 
     print("\n" + "="*60)
     print("[1/9] Loading benchmark data")
     print("="*60)
-    records = load_benchmark_steps(args.num_problems, args.seed)
+    records = load_benchmark_steps(args.num_problems, args.seed, Path(args.processbench_dir))
+    if not records:
+        raise SystemExit(f"No benchmark steps found in {args.processbench_dir}")
     n_steps = len(records)
 
     results: dict = {}
@@ -833,7 +850,7 @@ def main():
         print("[2/9] DistillPRM-1.5B  (Plan A = Plan B)")
         print("="*60)
         results["distillprm_1.5b"] = bench_distillprm(
-            DISTILLPRM_1_5B_CKPT, DISTILLPRM_1_5B_BACKBONE,
+            Path(args.distillprm_1_5b_checkpoint), Path(args.distillprm_1_5b_backbone),
             records, args.batch_sizes, args.warmup, device, args.max_length,
         )
     else:
@@ -844,7 +861,7 @@ def main():
         print("[3/9] DistillPRM-7B  (Plan A = Plan B)")
         print("="*60)
         results["distillprm_7b"] = bench_distillprm(
-            DISTILLPRM_7B_CKPT, DISTILLPRM_7B_BACKBONE,
+            Path(args.distillprm_7b_checkpoint), Path(args.distillprm_7b_backbone),
             records, args.batch_sizes, args.warmup, device, args.max_length,
         )
     else:
@@ -857,7 +874,7 @@ def main():
             print("[4/9] Plan A — GenPRM-1.5B (transformers.generate)")
             print("="*60)
             results["plan_a_genprm_1.5b"] = bench_genprm_transformers(
-                GENPRM_1_5B_DIR, records, args.warmup, args.batch_size_a,
+                Path(args.genprm_1_5b_model), records, args.warmup, args.batch_size_a,
                 device, args.max_tokens_s1, args.max_tokens_s2,
             )
         else:
@@ -868,7 +885,7 @@ def main():
             print("[5/9] Plan A — GenPRM-7B (transformers.generate)")
             print("="*60)
             results["plan_a_genprm_7b"] = bench_genprm_transformers(
-                GENPRM_7B_DIR, records, args.warmup, args.batch_size_a,
+                Path(args.genprm_7b_model), records, args.warmup, args.batch_size_a,
                 device, args.max_tokens_s1, args.max_tokens_s2,
             )
         else:
@@ -883,7 +900,7 @@ def main():
             print("[6/9] Plan B — GenPRM-1.5B (vLLM)")
             print("="*60)
             results["plan_b_genprm_1.5b"] = bench_genprm_vllm(
-                GENPRM_1_5B_DIR, records, args.warmup,
+                Path(args.genprm_1_5b_model), records, args.warmup,
                 args.max_tokens_s1, args.max_tokens_s2,
             )
         else:
@@ -894,7 +911,7 @@ def main():
             print("[7/9] Plan B — GenPRM-7B (vLLM)")
             print("="*60)
             results["plan_b_genprm_7b"] = bench_genprm_vllm(
-                GENPRM_7B_DIR, records, args.warmup,
+                Path(args.genprm_7b_model), records, args.warmup,
                 args.max_tokens_s1, args.max_tokens_s2,
             )
         else:
@@ -913,13 +930,13 @@ def main():
         "n_steps": n_steps,
         "results": results,
     }
-    json_path = REPORTS_DIR / "speed_benchmark_v2.json"
+    json_path = reports_dir / "speed_benchmark_v2.json"
     with open(json_path, "w") as f:
         json.dump(payload, f, indent=2)
     print(f"  JSON : {json_path}")
 
     report = format_report(results, n_steps, args)
-    md_path = REPORTS_DIR / "speed_benchmark_v2.md"
+    md_path = reports_dir / "speed_benchmark_v2.md"
     with open(md_path, "w") as f:
         f.write(report)
     print(f"  MD   : {md_path}")

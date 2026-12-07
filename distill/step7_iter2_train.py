@@ -21,6 +21,7 @@ import math
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import List, Optional
 
@@ -371,7 +372,7 @@ def main():
         )
 
     _collate_w = lambda b: weighted_collate_fn(b, pad_token_id=pad_id)
-    _collate   = lambda b: collate_fn(b, pad_token_id=pad_id)
+    _collate   = partial(collate_fn, pad_token_id=pad_id)
 
     train_sampler = DistributedSampler(train_ds, shuffle=True) if is_dist else None
     train_loader  = DataLoader(

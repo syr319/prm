@@ -77,7 +77,7 @@ def generate_candidates(
     existing:       dict,   # problem_text → candidates (for resuming)
 ) -> list:
     """Run vLLM generation. Skips problems already in `existing`."""
-    from vllm import LLM, SamplingParams            # type: ignore
+    from vllm import LLM, SamplingParams
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
@@ -114,8 +114,12 @@ def generate_candidates(
     outputs = llm.generate(prompts, sampling_params)
 
     new_results = []
+    if len(outputs) != len(todo):
+        raise RuntimeError("The generation server did not return one result per problem.")
     for prob, output in zip(todo, outputs):
         candidates = [o.text.strip() for o in output.outputs]
+        if len(candidates) != num_candidates:
+            raise RuntimeError(f"Expected {num_candidates} candidates, got {len(candidates)}.")
         new_results.append({
             "problem":    prob["problem"],
             "answer":     prob["answer"],
@@ -153,6 +157,8 @@ def main():
     if output_path.exists():
         with open(output_path, encoding="utf-8") as f:
             prev = json.load(f)
+        if any(len(record["candidates"]) != args.num_candidates for record in prev):
+            parser.error("Existing candidate counts differ from --num_candidates; use a new output file.")
         existing = {r["problem"]: r["candidates"] for r in prev}
         print(f"Resuming: {len(existing)} problems already generated.")
 
